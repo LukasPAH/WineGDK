@@ -1,6 +1,6 @@
 /*
  * Xbox Game runtime Library
- * 
+ *
  * Written by Weather
  *
  * This library is free software; you can redistribute it and/or
@@ -51,6 +51,7 @@
 #include <xsystem.h>
 #include <xgame.h>
 #include <xgameruntimefeature.h>
+#include <xgameprotocol.h>
 #include <xnetworking.h>
 #include <xuser.h>
 #include <xasync.h>
@@ -114,6 +115,7 @@ extern IXNetworkingImpl *x_networking;
 extern IXGameImpl *x_game;
 extern IXUserImpl6 *x_user;
 extern IXUserDeviceImpl *x_user_device;
+extern IXGameProtocolImpl *x_gameprotocol_impl;
 
 #ifdef __cplusplus
 extern ABI::Xodus::IIPCLayer *xodus_ipclayer;

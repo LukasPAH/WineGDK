@@ -1240,6 +1240,7 @@ SOURCES = \
 	xaudio2.idl \
 	xaudio2fx.idl \
 	xgameruntimefeature.idl \
+	xgameprotocol.idl \
 	xcmc.h \
 	xgame.idl \
 	xinput.h \
