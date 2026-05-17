@@ -52,6 +52,7 @@
 #include <xgame.h>
 #include <xgameruntimefeature.h>
 #include <xgameprotocol.h>
+#include <xgamesave.h>
 #include <xnetworking.h>
 #include <xuser.h>
 #include <xasync.h>
@@ -116,6 +117,7 @@ extern IXGameImpl *x_game;
 extern IXUserImpl6 *x_user;
 extern IXUserDeviceImpl *x_user_device;
 extern IXGameProtocolImpl *x_gameprotocol_impl;
+extern IXGameSave *x_game_save_impl;
 
 #ifdef __cplusplus
 extern ABI::Xodus::IIPCLayer *xodus_ipclayer;
