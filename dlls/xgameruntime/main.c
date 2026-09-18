@@ -327,6 +327,8 @@ HRESULT WINAPI QueryApiImpl( const GUID *runtimeClassId, REFIID interfaceId, voi
         return IXGameProtocolImpl_QueryInterface( x_gameprotocol_impl, interfaceId, out );
     if (IsEqualGUID( runtimeClassId, &CLSID_XGameSaveImpl ))
         return IXGameSave_QueryInterface( x_game_save_impl, interfaceId, out );
+    if (IsEqualGUID(runtimeClassId, &CLSID_XGameActivationImpl))
+        return IXGameActivationImpl_QueryInterface(x_game_activation_impl, interfaceId, out);
     FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( runtimeClassId ) );
     return E_NOTIMPL;
 }

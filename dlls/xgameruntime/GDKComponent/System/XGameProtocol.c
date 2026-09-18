@@ -68,10 +68,10 @@ static HRESULT WINAPI x_gameprotocol_XGameProtocolRegisterForActivation(IXGamePr
     return S_OK;
 }
 
-static void WINAPI x_gameprotocol_XGameProtocolActivationCallback(IXGameProtocolImpl *iface, void *context, const LPSTR protocolUri)
-{
-    FIXME("iface %p, context %p, protocolUri %p stub!\n", iface, context, protocolUri);
-}
+// static void WINAPI x_gameprotocol_XGameProtocolActivationCallback(IXGameProtocolImpl *iface, void *context, const LPSTR protocolUri)
+// {
+//     FIXME("iface %p, context %p, protocolUri %p stub!\n", iface, context, protocolUri);
+// }
 
 static BOOLEAN WINAPI x_gameprotocol_XGameProtocolUnregisterForActivation(IXGameProtocolImpl *iface, XTaskQueueRegistrationToken *token, boolean wait)
 {
@@ -87,7 +87,6 @@ static const struct IXGameProtocolImplVtbl x_gameprotocol_vtbl =
         /* IXGameProtocolImpl methods */
         x_gameprotocol_XGameProtocolRegisterForActivation,
         x_gameprotocol_XGameProtocolUnregisterForActivation,
-        x_gameprotocol_XGameProtocolActivationCallback,
 };
 
 static struct x_gameprotocol x_gameprotocol =
