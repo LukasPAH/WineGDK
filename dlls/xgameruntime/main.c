@@ -38,6 +38,7 @@ UINT32 titleId = 0;
 BOOLEAN fullTrust = FALSE;
 
 BOOLEAN initializeCalled = FALSE;
+static BOOLEAN configLoaded = FALSE;
 
 DEFINE_ASYNC_COMPLETED_HANDLER( async_action, IAsyncActionCompletedHandler, IAsyncAction );
 
@@ -219,15 +220,14 @@ _INIT:
 
     TRACE("gdkVer %ld, gsVer %ld, mode %d, options %p stub!\n", gdkVer, gsVer, mode, options);
 
-    if (initializeCalled) return S_OK;
     initializeCalled = TRUE;
+    if (configLoaded) return S_OK;
 
-    if (options)
+    if (options && options->gameConfig)
     {
-        if (options->isInlineConfig && !(config = xmlReadMemory( options->gameConfig, strlen( options->gameConfig ), NULL, NULL, 0 )))
-            return E_GAMERUNTIME_GAMECONFIG_BAD_FORMAT;
-        else if (!(config = xmlReadFile( options->gameConfig, NULL, 0 )))
-            return E_GAMERUNTIME_GAMECONFIG_BAD_FORMAT;
+        if (options->isInlineConfig) config = xmlReadMemory( options->gameConfig, strlen( options->gameConfig ), NULL, NULL, 0 );
+        else config = xmlReadFile( options->gameConfig, NULL, 0 );
+        if (!config) return E_GAMERUNTIME_GAMECONFIG_BAD_FORMAT;
     }
     else
     {
@@ -271,6 +271,7 @@ _INIT:
     else goto badconfig;
 
     xmlFreeDoc( config );
+    configLoaded = TRUE;
     return S_OK;
 
 badconfig:

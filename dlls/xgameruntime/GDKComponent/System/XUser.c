@@ -425,6 +425,8 @@ cleanup:
     if (object) IJsonObject_Release( object );
     if (SUCCEEDED(hr))
     {
+        if (impl->refreshToken) WindowsDeleteString( impl->refreshToken );
+        if (impl->accessToken) WindowsDeleteString( impl->accessToken );
         impl->refreshToken = newRefresh;
         impl->accessToken = newAccess;
         return hr;
@@ -1028,6 +1030,12 @@ static HRESULT WINAPI XUserAddProvider( XAsyncOp op, const XAsyncProviderData *d
             break;
 
         case XAsyncOp_DoWork:
+            if (!msaAppId)
+            {
+                WARN( "no MSAAppId loaded from MicrosoftGame.config.\n" );
+                hr = E_GAMERUNTIME_NOT_INITIALIZED;
+                goto complete;
+            }
 #if XODUS_INTEROP
             {
                 IAsyncOperation_IMsaTokenResponse *operation = NULL;
