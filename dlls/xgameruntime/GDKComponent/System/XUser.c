@@ -456,32 +456,48 @@ cleanup:
     return hr;
 }
 
+static HRESULT get_rps_ticket( struct XUser *impl, char **ticket )
+{
+    char *token;
+    HRESULT hr;
+    int len;
+
+    if (FAILED(hr = HSTRINGToMultiByte( impl->accessToken, &token ))) return hr;
+    if (token[0] && token[1] == '=')
+    {
+        *ticket = token;
+        return S_OK;
+    }
+
+    len = strlen( token ) + strlen( "t=" );
+    if ((*ticket = malloc( len + 1 ))) snprintf( *ticket, len + 1, "t=%s", token );
+    else hr = E_OUTOFMEMORY;
+    free( token );
+    return hr;
+}
+
 static HRESULT WINAPI user_RequestUserToken( IUser *iface )
 {
-    const char *template = "{\"TokenType\":\"JWT\",\"RelyingParty\":\"http://auth.xboxlive.com\",\"Properties\":{\"AuthMethod\":\"RPS\",\"SiteName\":\"user.auth.xboxlive.com\",\"RpsTicket\":\"";
+    static const char template[] = "{\"TokenType\":\"JWT\",\"RelyingParty\":\"http://auth.xboxlive.com\",\"Properties\":"
+            "{\"AuthMethod\":\"RPS\",\"SiteName\":\"user.auth.xboxlive.com\",\"RpsTicket\":\"%s\"}}";
     struct XUser *impl = impl_from_IUser( iface );
-    UINT32 tokenLen, wTokenLen;
+    char *body = NULL, *ticket = NULL;
     IJsonObject *object = NULL;
-    const WCHAR *wToken;
     UCHAR *buf = NULL;
-    char *body = NULL;
     SIZE_T bufSize;
     HRESULT hr;
+    int len;
 
     TRACE( "iface %p.\n", iface );
 
-    wToken = WindowsGetStringRawBuffer( impl->accessToken, &wTokenLen );
-    if (!(tokenLen = WideCharToMultiByte( CP_UTF8, WC_ERR_INVALID_CHARS, wToken, wTokenLen, NULL, 0, NULL, NULL ))) goto error;
-    if (!(body = calloc( strlen( template ) + tokenLen + strlen( "\"}}" ), sizeof(char) )))
+    if (FAILED(hr = get_rps_ticket( impl, &ticket ))) goto cleanup;
+    len = snprintf( NULL, 0, template, ticket );
+    if (!(body = malloc( len + 1 )))
     {
         hr = E_OUTOFMEMORY;
         goto cleanup;
     }
-
-    /* construct request body */
-    strcpy( body, template );
-    if (!WideCharToMultiByte( CP_UTF8, WC_ERR_INVALID_CHARS, wToken, wTokenLen, body + strlen( template ), tokenLen, NULL, NULL )) goto error;
-    strcat( body, "\"}}" );
+    snprintf( body, len + 1, template, ticket );
 
     if (FAILED(hr = http_request( L"POST", L"user.auth.xboxlive.com", L"/user/authenticate", body, CT_JSON, ACCEPT_JSON, &buf, &bufSize )))
     {
@@ -495,13 +511,11 @@ static HRESULT WINAPI user_RequestUserToken( IUser *iface )
     }
     if (FAILED(hr = get_json_string( object, L"Token", &impl->userToken )))
         WARN( "User-token response lacked Token, hr %#lx.\n", hr );
-    goto cleanup;
 
-error:
-    hr = HRESULT_FROM_WIN32( GetLastError() );
 cleanup:
-    if (buf) free( buf );
-    if (body) free( body );
+    free( buf );
+    free( body );
+    free( ticket );
     if (object) IJsonObject_Release( object );
     return hr;
 }
@@ -1113,6 +1127,7 @@ struct XUserAddContext
 
 #if XODUS_INTEROP
 DEFINE_ASYNC_COMPLETED_HANDLER( async_operation_msa_token_response, IAsyncOperationCompletedHandler_IMsaTokenResponse, IAsyncOperation_IMsaTokenResponse )
+DEFINE_ASYNC_COMPLETED_HANDLER( async_operation_token_and_signature_response, IAsyncOperationCompletedHandler_ITokenAndSignatureResponse, IAsyncOperation_ITokenAndSignatureResponse )
 #endif
 
 static HRESULT WINAPI XUserAddProvider( XAsyncOp op, const XAsyncProviderData *data )
@@ -1484,6 +1499,119 @@ struct XUserGetTokenAndSignatureContext
     };
 };
 
+static HRESULT set_token_and_signature_result( struct XUserGetTokenAndSignatureContext *context, const char *token,
+                                               const char *signature, UINT32 *dataSize )
+{
+    int tokenLen = strlen( token ), signatureLen = strlen( signature );
+
+    if (context->isUtf16)
+    {
+        int wTokenLen = MultiByteToWideChar( CP_UTF8, 0, token, tokenLen, NULL, 0 );
+        int wSignatureLen = MultiByteToWideChar( CP_UTF8, 0, signature, signatureLen, NULL, 0 );
+        WCHAR *wToken;
+
+        if (!wTokenLen || !wSignatureLen) return HRESULT_FROM_WIN32( GetLastError() );
+        *dataSize = sizeof(*context->dataUtf16) + (wTokenLen + wSignatureLen + 2) * sizeof(WCHAR);
+        if (!(context->dataUtf16 = calloc( 1, *dataSize ))) return E_OUTOFMEMORY;
+        wToken = (WCHAR *)(context->dataUtf16 + 1);
+        MultiByteToWideChar( CP_UTF8, 0, token, tokenLen, wToken, wTokenLen );
+        MultiByteToWideChar( CP_UTF8, 0, signature, signatureLen, wToken + wTokenLen + 1, wSignatureLen );
+        context->dataUtf16->token = wToken;
+        context->dataUtf16->tokenCount = wTokenLen;
+        context->dataUtf16->signature = wToken + wTokenLen + 1;
+        context->dataUtf16->signatureCount = wSignatureLen;
+    }
+    else
+    {
+        char *auth;
+
+        *dataSize = sizeof(*context->data) + tokenLen + signatureLen + 2;
+        if (!(context->data = calloc( 1, *dataSize ))) return E_OUTOFMEMORY;
+        auth = (char *)(context->data + 1);
+        memcpy( auth, token, tokenLen );
+        memcpy( auth + tokenLen + 1, signature, signatureLen );
+        context->data->token = auth;
+        context->data->tokenSize = tokenLen;
+        context->data->signature = auth + tokenLen + 1;
+        context->data->signatureSize = signatureLen;
+    }
+    return S_OK;
+}
+
+#if XODUS_INTEROP
+static HRESULT base64_string( const void *data, SIZE_T size, char **out )
+{
+    SIZE_T len = (size + 2) / 3 * 4;
+    HRESULT hr;
+
+    if (size > UINT_MAX / 2) return E_INVALIDARG;
+    if (!(*out = calloc( 1, len + 1 ))) return E_OUTOFMEMORY;
+    if (FAILED(hr = encode_base64( size, data, len, *out, TRUE )))
+    {
+        free( *out );
+        *out = NULL;
+    }
+    return hr;
+}
+
+static HRESULT xodus_get_token_and_signature( struct XUserGetTokenAndSignatureContext *context, const char *relyingParty,
+                                              const char *pathAndQuery, SIZE_T pathAndQueryLen, UINT32 *dataSize )
+{
+    IAsyncOperation_ITokenAndSignatureResponse *operation = NULL;
+    char *path = NULL, *headers = NULL, *body = NULL;
+    ITokenAndSignatureResponse *response = NULL;
+    const char *token = NULL, *signature = NULL;
+    UINT64 xuid = 0;
+    DWORD async;
+    HRESULT hr;
+
+    if (!msaAppId || !titleId) return E_NOTIMPL;
+
+    if (!(path = malloc( pathAndQueryLen + 1 )))
+    {
+        hr = E_OUTOFMEMORY;
+        goto done;
+    }
+    memcpy( path, pathAndQuery, pathAndQueryLen );
+    path[pathAndQueryLen] = 0;
+    if (FAILED(hr = base64_string( context->headers, context->headersSize, &headers ))) goto done;
+    if (FAILED(hr = base64_string( context->bodyBuffer, min( context->bodySize, 0x2000 ), &body ))) goto done;
+
+    if (FAILED(hr = IXodusService_TokenAndSignatureRequest( xodus_service, msaAppId, titleId, relyingParty, context->method,
+                                                            path, headers, body,
+                                                            !!(context->options & XUserGetTokenAndSignatureOptions_ForceRefresh),
+                                                            &operation )))
+        goto done;
+    if ((async = await_IAsyncOperation_ITokenAndSignatureResponse( operation, INFINITE )))
+    {
+        WARN( "Waiting for Xodus failed, status %lu.\n", async );
+        hr = E_ABORT;
+        goto done;
+    }
+    if (FAILED(hr = IAsyncOperation_ITokenAndSignatureResponse_GetResults( operation, &response ))) goto done;
+    if (FAILED(hr = ITokenAndSignatureResponse_get_Xuid( response, &xuid ))) goto done;
+    if (xuid != context->user->xuid)
+    {
+        WARN( "Xodus's token is for another user.\n" );
+        hr = E_FAIL;
+        goto done;
+    }
+    if (FAILED(hr = ITokenAndSignatureResponse_get_Token( response, &token ))) goto done;
+    if (FAILED(hr = ITokenAndSignatureResponse_get_Signature( response, &signature ))) goto done;
+    hr = set_token_and_signature_result( context, token, signature, dataSize );
+
+done:
+    free( (void *)signature );
+    free( (void *)token );
+    free( body );
+    free( headers );
+    free( path );
+    if (response) ITokenAndSignatureResponse_Release( response );
+    if (operation) IAsyncOperation_ITokenAndSignatureResponse_Release( operation );
+    return hr;
+}
+#endif
+
 static HRESULT WINAPI XUserGetTokenAndSignatureProvider( XAsyncOp op, const XAsyncProviderData *data )
 {
     URL_COMPONENTSA uc = { .dwStructSize = sizeof(URL_COMPONENTSA), .dwSchemeLength = -1, .dwHostNameLength = -1,
@@ -1546,6 +1674,14 @@ static HRESULT WINAPI XUserGetTokenAndSignatureProvider( XAsyncOp op, const XAsy
             if (!InternetCrackUrlA( context->url, 0, 0, &uc )) goto error;
             pathAndQueryLen = uc.dwUrlPathLength + uc.dwExtraInfoLength;
             relyingParty = user_GetRelyingParty( context->user, &uc, origin, sizeof(origin) );
+#if XODUS_INTEROP
+            if (SUCCEEDED(hr = xodus_get_token_and_signature( context, relyingParty, uc.lpszUrlPath, pathAndQueryLen, &dataSize )))
+            {
+                TRACE( "Using Xodus's title token, relying party %s, for %s.\n", debugstr_a( relyingParty ), debugstr_a( context->url ) );
+                goto cleanup;
+            }
+            TRACE( "No title token from Xodus for %s, hr %#lx; using a user token.\n", debugstr_a( relyingParty ), hr );
+#endif
             AcquireSRWLockExclusive( &context->user->xstsLock );
             xstsLocked = TRUE;
             if (FAILED(hr = user_get_xsts_token( context->user, relyingParty, &xstsToken ))) goto cleanup;

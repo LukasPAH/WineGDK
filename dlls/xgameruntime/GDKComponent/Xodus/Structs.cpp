@@ -244,3 +244,71 @@ MsaTokenResponse::get_Expiry( ABI::Windows::Foundation::DateTime *out )
     *out = Expiry;
     return S_OK;
 }
+
+TokenAndSignatureResponse::~TokenAndSignatureResponse()
+{
+    free( token );
+    free( signature );
+}
+
+HRESULT WINAPI
+TokenAndSignatureResponse::QueryInterface( REFIID iid, void **out ) noexcept
+{
+    TRACE( "iface %p, iid %s, out %p.\n", this, debugstr_guid( &iid ), out );
+
+    if (!out) return E_POINTER;
+    *out = nullptr;
+
+    if ( iid == __uuidof( IUnknown ) ||
+         iid == __uuidof( IAgileObject ) ||
+         iid == __uuidof( ITokenAndSignatureResponse ) )
+    {
+        AddRef();
+        *out = static_cast<ITokenAndSignatureResponse *>(this);
+        return S_OK;
+    }
+
+    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( &iid ) );
+    return E_NOINTERFACE;
+}
+
+ULONG WINAPI
+TokenAndSignatureResponse::AddRef() noexcept
+{
+    ULONG curr = static_cast<ULONG>(++ref);
+    TRACE( "iface %p increasing refcount to %lu.\n", this, curr );
+    return curr;
+}
+
+ULONG WINAPI
+TokenAndSignatureResponse::Release() noexcept
+{
+    ULONG curr = static_cast<ULONG>(--ref);
+    TRACE( "iface %p decreasing refcount to %lu.\n", this, curr );
+    if ( !curr ) delete this;
+    return curr;
+}
+
+HRESULT WINAPI
+TokenAndSignatureResponse::get_Token( const char **out )
+{
+    TRACE( "iface %p, out %p.\n", this, out );
+    if (!(*out = strdup( token ))) return E_OUTOFMEMORY;
+    return S_OK;
+}
+
+HRESULT WINAPI
+TokenAndSignatureResponse::get_Signature( const char **out )
+{
+    TRACE( "iface %p, out %p.\n", this, out );
+    if (!(*out = strdup( signature ))) return E_OUTOFMEMORY;
+    return S_OK;
+}
+
+HRESULT WINAPI
+TokenAndSignatureResponse::get_Xuid( UINT64 *out )
+{
+    TRACE( "iface %p, out %p.\n", this, out );
+    *out = xuid;
+    return S_OK;
+}

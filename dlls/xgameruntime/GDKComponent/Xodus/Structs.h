@@ -22,6 +22,7 @@
 #include "../../private.h"
 
 #include <atomic>
+#include <string>
 
 #ifndef __XODUS_STRUCTS__
 #define __XODUS_STRUCTS__
@@ -127,6 +128,44 @@ struct MsaTokenRequestContext
     const char *clientId;
     boolean allowUi;
     boolean fullTrust;
+};
+
+struct TokenAndSignatureResponse :
+    public ITokenAndSignatureResponse
+{
+public:
+    TokenAndSignatureResponse( char *token, char *signature, UINT64 xuid )
+        : token(token), signature(signature), xuid(xuid) {};
+    virtual ~TokenAndSignatureResponse();
+
+    TokenAndSignatureResponse( const TokenAndSignatureResponse& ) = delete;
+    TokenAndSignatureResponse& operator=( const TokenAndSignatureResponse& ) = delete;
+
+    HRESULT WINAPI QueryInterface( REFIID iid, void **out ) noexcept override;
+    ULONG WINAPI AddRef() noexcept override;
+    ULONG WINAPI Release() noexcept override;
+
+    HRESULT WINAPI get_Token( const char **out ) override;
+    HRESULT WINAPI get_Signature( const char **out ) override;
+    HRESULT WINAPI get_Xuid( UINT64 *out ) override;
+
+private:
+    char *token;
+    char *signature;
+    UINT64 xuid;
+    std::atomic_long ref{ 1 };
+};
+
+struct TokenAndSignatureRequestContext
+{
+    std::string clientId;
+    UINT32 titleId;
+    std::string relyingParty;
+    std::string method;
+    std::string pathAndQuery;
+    std::string headers;
+    std::string body;
+    boolean forceRefresh;
 };
 
 #endif

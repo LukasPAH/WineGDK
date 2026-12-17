@@ -25,6 +25,7 @@
 
 #include "robuffer.h"
 #include <atomic>
+#include <mutex>
 
 WINE_DEFAULT_DEBUG_CHANNEL(xodus);
 
@@ -121,6 +122,33 @@ public:
         TRACE( "clientId %s, operation %p.\n", debugstr_a( clientId ), operation );
         return AsyncOperation<IMsaTokenResponse *>::Create( static_cast<IUnknown *>(this), ctx,
                                                             MsaTokenRequestAsync, operation );
+    }
+
+    HRESULT WINAPI
+    TokenAndSignatureRequest( const char *clientId, UINT32 titleId, const char *relyingParty, const char *method,
+                              const char *pathAndQuery, const char *headers, const char *body, boolean forceRefresh,
+                              IAsyncOperation<ITokenAndSignatureResponse *> **operation ) override
+    {
+        TokenAndSignatureRequestContext *ctx;
+        HRESULT hr;
+
+        TRACE( "clientId %s, titleId %#x, relyingParty %s, method %s, pathAndQuery %s, operation %p.\n",
+               debugstr_a( clientId ), titleId, debugstr_a( relyingParty ), debugstr_a( method ),
+               debugstr_a( pathAndQuery ), operation );
+
+        try
+        {
+            ctx = new TokenAndSignatureRequestContext( { clientId, titleId, relyingParty, method, pathAndQuery,
+                                                         headers, body, forceRefresh } );
+        }
+        catch (const std::bad_alloc &)
+        {
+            return E_OUTOFMEMORY;
+        }
+        if (FAILED(hr = AsyncOperation<ITokenAndSignatureResponse *>::Create( static_cast<IUnknown *>(this), ctx,
+                                                                             TokenAndSignatureRequestAsync, operation )))
+            delete ctx;
+        return hr;
     }
 
 private:
@@ -251,6 +279,99 @@ private:
         if (asyncop) asyncop->Release();
         if (xml) free( xml );
         factory->Release();
+        delete ctx;
+        return hr;
+    }
+
+    static const DWORD TOKEN_REQUEST_TIMEOUT_MS = 30000;
+
+    static HRESULT WINAPI
+    TokenAndSignatureRequestAsync( IUnknown *invoker, PVOID param, PROPVARIANT *result )
+    {
+        static std::mutex request_lock;
+        IBufferByteAccess *requestByteAccess = nullptr, *responseByteAccess = nullptr;
+        IXodusIPCPacket *requestPacket = nullptr, *responsePacket = nullptr;
+        IBuffer *requestMessage = nullptr, *responseMessage = nullptr;
+        auto ctx = static_cast<TokenAndSignatureRequestContext *>(param);
+        IAsyncOperation<IXodusIPCPacket *> *asyncop = nullptr;
+        UINT16 messageType = 5;
+        ITokenAndSignatureResponse *response = nullptr;
+        IBufferFactory *factory = nullptr;
+        HSTRING_HEADER classNameHeader;
+        char *xml = nullptr;
+        HSTRING className;
+        SIZE_T xmlSize;
+        BYTE *buffer;
+        HRESULT hr;
+
+        if (FAILED(hr = WindowsCreateStringReference( RuntimeClass_Windows_Storage_Streams_Buffer,
+                                                      wcslen( RuntimeClass_Windows_Storage_Streams_Buffer ),
+                                                      &classNameHeader, &className ))) goto cleanup;
+        if (FAILED(hr = RoGetActivationFactory( className, __uuidof( IBufferFactory ), (void **)&factory ))) goto cleanup;
+        if (FAILED(hr = xodus_xml_builder->BuildTokenAndSignatureRequestXml(
+                ctx->clientId.c_str(), ctx->titleId, ctx->relyingParty.c_str(), ctx->method.c_str(),
+                ctx->pathAndQuery.c_str(), ctx->headers.c_str(), ctx->body.c_str(), ctx->forceRefresh, &xml )))
+            goto cleanup;
+        if ((xmlSize = strlen( xml ) + 1) > 0xffff)
+        {
+            WARN( "Request of %Iu bytes is too large for Xodus.\n", xmlSize );
+            hr = E_INVALIDARG;
+            goto cleanup;
+        }
+        if (FAILED(hr = factory->Create( xmlSize, &requestMessage ))) goto cleanup;
+        if (FAILED(hr = requestMessage->QueryInterface<IBufferByteAccess>( &requestByteAccess ))) goto cleanup;
+        if (FAILED(hr = requestByteAccess->Buffer( &buffer ))) goto cleanup;
+        if (FAILED(hr = requestMessage->put_Length( xmlSize ))) goto cleanup;
+        memcpy( buffer, xml, xmlSize );
+
+        requestPacket = new XodusIPCPacket( MagicHeaderType::XML, messageType, requestMessage );
+        {
+            const std::lock_guard<std::mutex> lock( request_lock );
+
+            if (FAILED(hr = xodus_ipclayer->SendRequestAsync( requestPacket, TOKEN_REQUEST_TIMEOUT_MS, &asyncop )))
+                goto cleanup;
+            if (AsyncOperationCompletedHandler<IXodusIPCPacket *>::await_AsyncOperation( asyncop, INFINITE ))
+            {
+                hr = E_FAIL;
+                goto cleanup;
+            }
+        }
+
+        if (FAILED(hr = asyncop->GetResults( &responsePacket ))) goto cleanup;
+        if (!responsePacket)
+        {
+            hr = E_FAIL;
+            goto cleanup;
+        }
+        responsePacket->get_MessageType( &messageType );
+        if (messageType != 6)
+        {
+            hr = E_FAIL;
+            goto cleanup;
+        }
+
+        if (FAILED(hr = responsePacket->get_Message( &responseMessage ))) goto cleanup;
+        if (FAILED(hr = responseMessage->QueryInterface<IBufferByteAccess>( &responseByteAccess ))) goto cleanup;
+        if (FAILED(hr = responseByteAccess->Buffer( &buffer ))) goto cleanup;
+        if (FAILED(hr = xodus_xml_builder->FromTokenAndSignatureResponseXml( reinterpret_cast<char *>(buffer), &response )))
+        {
+            TRACE( "Xodus has no title token for %s.\n", debugstr_a( ctx->relyingParty.c_str() ) );
+            goto cleanup;
+        }
+
+        result->vt = VT_UNKNOWN;
+        result->punkVal = response;
+
+    cleanup:
+        if (responseByteAccess) responseByteAccess->Release();
+        if (requestByteAccess) requestByteAccess->Release();
+        if (responseMessage) responseMessage->Release();
+        if (requestMessage) requestMessage->Release();
+        if (responsePacket) responsePacket->Release();
+        if (requestPacket) requestPacket->Release();
+        if (asyncop) asyncop->Release();
+        if (factory) factory->Release();
+        if (xml) free( xml );
         delete ctx;
         return hr;
     }
