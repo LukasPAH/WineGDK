@@ -1108,8 +1108,10 @@ static void WINAPI x_user_XUserCloseHandle( IXUserImpl6 *iface, XUserHandle user
 
 static INT32 WINAPI x_user_XUserCompare( IXUserImpl6 *iface, XUserHandle user1, XUserHandle user2 )
 {
-    FIXME( "iface %p, user1 %p, user2 %p stub!\n", iface, user1, user2 );
-    return E_NOTIMPL;
+    TRACE( "iface %p, user1 %p, user2 %p.\n", iface, user1, user2 );
+
+    if (user1 == user2) return 0;
+    return (ULONG_PTR)user1 < (ULONG_PTR)user2 ? -1 : 1;
 }
 
 static HRESULT WINAPI x_user_XUserGetMaxUsers( IXUserImpl6 *iface, UINT32 *maxUsers )
@@ -1129,6 +1131,54 @@ struct XUserAddContext
 DEFINE_ASYNC_COMPLETED_HANDLER( async_operation_msa_token_response, IAsyncOperationCompletedHandler_IMsaTokenResponse, IAsyncOperation_IMsaTokenResponse )
 DEFINE_ASYNC_COMPLETED_HANDLER( async_operation_token_and_signature_response, IAsyncOperationCompletedHandler_ITokenAndSignatureResponse, IAsyncOperation_ITokenAndSignatureResponse )
 #endif
+
+static SRWLOCK default_user_lock = SRWLOCK_INIT;
+static XUserHandle default_user;
+
+static HRESULT sign_in_default_user( XUserAddOptions options, XUserHandle *user )
+{
+    HRESULT hr;
+
+#if XODUS_INTEROP
+    {
+        IAsyncOperation_IMsaTokenResponse *operation = NULL;
+        IMsaTokenResponse *response = NULL;
+        const char *access_token = NULL;
+        DWORD async;
+
+        hr = IXodusService_MsaTokenRequest(
+            xodus_service, msaAppId, options & XUserAddOptions_AddDefaultUserAllowingUI,
+            fullTrust, &operation
+        );
+        if (FAILED(hr))
+            WARN( "failed to request MSA token from Xodus, hr %#lx.\n", hr );
+        else if ((async = await_IAsyncOperation_IMsaTokenResponse( operation,
+                        options & XUserAddOptions_AddDefaultUserAllowingUI ? INFINITE : IPC_REQUEST_TIMEOUT_MS )))
+        {
+            if (async == STATUS_TIMEOUT)
+                WARN( "Timeout while waiting for MSA_TOKEN_RESPONSE response.\n" );
+            else
+                WARN( "Async action await failed. Status was %ld.\n", async );
+            hr = E_ABORT;
+        }
+        else if (FAILED(hr = IAsyncOperation_IMsaTokenResponse_GetResults( operation, &response )))
+            WARN( "Xodus MSA operation failed, hr %#lx.\n", hr );
+        else if (FAILED(hr = IMsaTokenResponse_get_Token( response, &access_token )))
+            WARN( "Xodus MSA result failed, hr %#lx.\n", hr );
+        else if (FAILED(hr = LoadMsaUser( access_token, user )))
+            WARN( "Xodus user initialization failed, hr %#lx.\n", hr );
+
+        free( (void *)access_token );
+        if (response) IMsaTokenResponse_Release( response );
+        if (operation) IAsyncOperation_IMsaTokenResponse_Release( operation );
+        if (SUCCEEDED(hr)) return hr;
+    }
+#endif
+    if (options & XUserAddOptions_AddDefaultUserSilently)
+        hr = LoadDefaultUser( user );
+    else hr = E_ABORT;
+    return hr;
+}
 
 static HRESULT WINAPI XUserAddProvider( XAsyncOp op, const XAsyncProviderData *data )
 {
@@ -1156,48 +1206,25 @@ static HRESULT WINAPI XUserAddProvider( XAsyncOp op, const XAsyncProviderData *d
                 hr = E_GAMERUNTIME_NOT_INITIALIZED;
                 goto complete;
             }
-#if XODUS_INTEROP
+            if (!(context->options & (XUserAddOptions_AddDefaultUserSilently | XUserAddOptions_AddDefaultUserAllowingUI)))
             {
-                IAsyncOperation_IMsaTokenResponse *operation = NULL;
-                IMsaTokenResponse *response = NULL;
-                const char *access_token = NULL;
-                DWORD async;
-
-                if (context->options & XUserAddOptions_AddDefaultUserSilently ||
-                    context->options & XUserAddOptions_AddDefaultUserAllowingUI)
-                {
-                    hr = IXodusService_MsaTokenRequest(
-                        xodus_service, msaAppId, context->options & XUserAddOptions_AddDefaultUserAllowingUI,
-                        fullTrust, &operation
-                    );
-                    if (FAILED(hr))
-                        WARN( "failed to request MSA token from Xodus, hr %#lx.\n", hr );
-                    else if ((async = await_IAsyncOperation_IMsaTokenResponse( operation,
-                                    context->options & XUserAddOptions_AddDefaultUserAllowingUI ? INFINITE : IPC_REQUEST_TIMEOUT_MS )))
-                    {
-                        if (async == STATUS_TIMEOUT)
-                            WARN( "Timeout while waiting for MSA_TOKEN_RESPONSE response.\n" );
-                        else
-                            WARN( "Async action await failed. Status was %ld.\n", async );
-                        hr = E_ABORT;
-                    }
-                    else if (FAILED(hr = IAsyncOperation_IMsaTokenResponse_GetResults( operation, &response )))
-                        WARN( "Xodus MSA operation failed, hr %#lx.\n", hr );
-                    else if (FAILED(hr = IMsaTokenResponse_get_Token( response, &access_token )))
-                        WARN( "Xodus MSA result failed, hr %#lx.\n", hr );
-                    else if (FAILED(hr = LoadMsaUser( access_token, &context->user )))
-                        WARN( "Xodus user initialization failed, hr %#lx.\n", hr );
-
-                    free( (void *)access_token );
-                    if (response) IMsaTokenResponse_Release( response );
-                    if (operation) IAsyncOperation_IMsaTokenResponse_Release( operation );
-                    if (SUCCEEDED(hr)) goto complete;
-                }
+                hr = E_ABORT;
+                goto complete;
             }
-#endif
-            if (context->options & XUserAddOptions_AddDefaultUserSilently)
-                hr = LoadDefaultUser( &context->user );
-            else hr = E_ABORT;
+
+            AcquireSRWLockExclusive( &default_user_lock );
+            if (default_user)
+            {
+                TRACE( "Returning the signed-in default user %p.\n", default_user );
+                hr = S_OK;
+            }
+            else hr = sign_in_default_user( context->options, &default_user );
+            if (SUCCEEDED(hr))
+            {
+                IUser_AddRef( &default_user->IUser_iface );
+                context->user = default_user;
+            }
+            ReleaseSRWLockExclusive( &default_user_lock );
 
         complete:
             IXThreadingImpl_XAsyncComplete( xthreading, data->async, hr, SUCCEEDED(hr) ? sizeof(XUserHandle) : 0 );
