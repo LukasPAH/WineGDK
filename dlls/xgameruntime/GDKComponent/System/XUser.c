@@ -38,6 +38,9 @@ static const char PROOF_KEY_TEMPLATE2[] = "\",\"y\":\"";
 /* x & y are 43 chars */
 #define PROOF_KEY_SIZE ARRAY_SIZE( PROOF_KEY_TEMPLATE ) + ARRAY_SIZE( PROOF_KEY_TEMPLATE2 ) + 86
 
+#define XSTS_DEFAULT_LIFETIME (60 * 60 * (ULONGLONG)10000000)
+#define XSTS_REFRESH_MARGIN   (5 * 60 * (ULONGLONG)10000000)
+
 static HRESULT MultiByteToHSTRING( const char *str, UINT32 str_size, HSTRING *hstr )
 {
     UINT32 wstr_size;
@@ -137,6 +140,7 @@ struct endpoint
 
 static void free_endpoints( struct endpoint *endpoints, UINT32 count )
 {
+    if (!endpoints) return;
     for (UINT32 i = 0; i < count; ++i)
     {
         free( endpoints[i].host );
@@ -150,6 +154,13 @@ struct policy
 {
     UINT32 version;
     UINT32 maxBodyBytes;
+};
+
+struct xsts_token
+{
+    char *relyingParty;
+    HSTRING token;
+    ULONGLONG expiry;
 };
 
 struct XUser
@@ -166,8 +177,8 @@ struct XUser
     HSTRING accessToken;
     HSTRING refreshToken;
     HSTRING userToken;
-    HSTRING xstsToken;
-    char *xstsRelyingParty;
+    struct xsts_token *xstsTokens;
+    UINT32 xstsTokensLen;
     SRWLOCK xstsLock;
 
     HSTRING publicGamerpic;
@@ -213,7 +224,7 @@ static BOOL endpoint_host_matches( const char *host, SIZE_T host_length, const c
             ascii_equal_i( host + host_length - pattern_length, pattern, pattern_length );
 }
 
-static const char *user_GetRelyingParty( struct XUser *impl, const URL_COMPONENTSA *url )
+static const char *user_GetRelyingParty( struct XUser *impl, const URL_COMPONENTSA *url, char *origin, SIZE_T originSize )
 {
     const struct endpoint *best = NULL;
     SIZE_T best_score = 0;
@@ -241,7 +252,12 @@ static const char *user_GetRelyingParty( struct XUser *impl, const URL_COMPONENT
     if (best) return best->relyingParty;
     if (endpoint_host_matches( url->lpszHostName, url->dwHostNameLength, "playfabapi.com" ))
         return "http://playfab.xboxlive.com/";
-    return "http://xboxlive.com";
+    if (endpoint_host_matches( url->lpszHostName, url->dwHostNameLength, "xboxlive.com" ))
+        return "http://xboxlive.com";
+
+    snprintf( origin, originSize, "%.*s://%.*s/", (int)url->dwSchemeLength, url->lpszScheme,
+              (int)url->dwHostNameLength, url->lpszHostName );
+    return origin;
 }
 
 static ULONG WINAPI user_AddRef( IUser *iface )
@@ -264,8 +280,12 @@ static ULONG WINAPI user_Release( IUser *iface )
         if (impl->accessToken) WindowsDeleteString( impl->accessToken );
         if (impl->refreshToken) WindowsDeleteString( impl->refreshToken );
         if (impl->userToken) WindowsDeleteString( impl->userToken );
-        if (impl->xstsToken) WindowsDeleteString( impl->xstsToken );
-        free( impl->xstsRelyingParty );
+        for (UINT32 i = 0; i < impl->xstsTokensLen; ++i)
+        {
+            free( impl->xstsTokens[i].relyingParty );
+            WindowsDeleteString( impl->xstsTokens[i].token );
+        }
+        free( impl->xstsTokens );
         if (impl->publicGamerpic) WindowsDeleteString( impl->publicGamerpic );
         if (impl->classicGamertag) WindowsDeleteString( impl->classicGamertag );
         if (impl->modernGamertag) WindowsDeleteString( impl->modernGamertag );
@@ -486,6 +506,41 @@ cleanup:
     return hr;
 }
 
+static ULONGLONG get_current_filetime( void )
+{
+    FILETIME now;
+
+    GetSystemTimeAsFileTime( &now );
+    return ((ULONGLONG)now.dwHighDateTime << 32) | now.dwLowDateTime;
+}
+
+static ULONGLONG get_xsts_expiry( IJsonObject *object )
+{
+    SYSTEMTIME st = {0};
+    HSTRING notAfter;
+    BOOL parsed = FALSE;
+    FILETIME ft;
+
+    if (SUCCEEDED(get_json_string( object, L"NotAfter", &notAfter )))
+    {
+        parsed = swscanf( WindowsGetStringRawBuffer( notAfter, NULL ), L"%hu-%hu-%huT%hu:%hu:%hu", &st.wYear,
+                          &st.wMonth, &st.wDay, &st.wHour, &st.wMinute, &st.wSecond ) == 6 &&
+                 SystemTimeToFileTime( &st, &ft );
+        WindowsDeleteString( notAfter );
+    }
+    if (parsed) return ((ULONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+
+    WARN( "XSTS response has no usable NotAfter.\n" );
+    return get_current_filetime() + XSTS_DEFAULT_LIFETIME;
+}
+
+static struct xsts_token *user_find_xsts_token( struct XUser *impl, const char *relyingParty )
+{
+    for (UINT32 i = 0; i < impl->xstsTokensLen; ++i)
+        if (!strcmp( impl->xstsTokens[i].relyingParty, relyingParty )) return &impl->xstsTokens[i];
+    return NULL;
+}
+
 static HRESULT user_request_xsts_token( struct XUser *impl, const char *relyingParty )
 {
     static const char prefix[] = "{\"TokenType\":\"JWT\",\"RelyingParty\":\"";
@@ -493,12 +548,14 @@ static HRESULT user_request_xsts_token( struct XUser *impl, const char *relyingP
     static const char userTokens[] = ",\"UserTokens\":[\"";
     IJsonObject *child = NULL, *claims = NULL, *object = NULL;
     HSTRING newToken = NULL, newUserHash = NULL, xuid = NULL;
+    struct xsts_token *cached, *tokens;
     UINT32 tokenLen, wTokenLen;
     char *body = NULL, *newRelyingParty = NULL, *token;
     IJsonArray *array = NULL;
     UCHAR *buffer = NULL;
     const WCHAR *wToken;
     SIZE_T bufferSize;
+    ULONGLONG expiry;
     UINT64 newXuid;
     HRESULT hr;
 
@@ -541,22 +598,31 @@ static HRESULT user_request_xsts_token( struct XUser *impl, const char *relyingP
         }
     }
     hr = S_OK;
-    if (!(newRelyingParty = strdup( relyingParty )))
+    expiry = get_xsts_expiry( object );
+
+    if (!(cached = user_find_xsts_token( impl, relyingParty )))
     {
-        hr = E_OUTOFMEMORY;
-        goto cleanup;
+        if (!(newRelyingParty = strdup( relyingParty )) ||
+            !(tokens = realloc( impl->xstsTokens, (impl->xstsTokensLen + 1) * sizeof(*tokens) )))
+        {
+            hr = E_OUTOFMEMORY;
+            goto cleanup;
+        }
+        impl->xstsTokens = tokens;
+        cached = &tokens[impl->xstsTokensLen++];
+        cached->relyingParty = newRelyingParty;
+        cached->token = NULL;
+        newRelyingParty = NULL;
     }
 
-    if (impl->xstsToken) WindowsDeleteString( impl->xstsToken );
+    WindowsDeleteString( cached->token );
     if (impl->userHash) WindowsDeleteString( impl->userHash );
-    free( impl->xstsRelyingParty );
-    impl->xstsToken = newToken;
+    cached->token = newToken;
+    cached->expiry = expiry;
     impl->userHash = newUserHash;
-    impl->xstsRelyingParty = newRelyingParty;
     impl->xuid = newXuid;
     newToken = NULL;
     newUserHash = NULL;
-    newRelyingParty = NULL;
 
 cleanup:
     free( body );
@@ -574,6 +640,20 @@ cleanup:
 error:
     hr = HRESULT_FROM_WIN32( GetLastError() );
     goto cleanup;
+}
+
+static HRESULT user_get_xsts_token( struct XUser *impl, const char *relyingParty, HSTRING *token )
+{
+    struct xsts_token *cached = user_find_xsts_token( impl, relyingParty );
+    HRESULT hr;
+
+    if (!cached || cached->expiry <= get_current_filetime() + XSTS_REFRESH_MARGIN)
+    {
+        if (FAILED(hr = user_request_xsts_token( impl, relyingParty ))) return hr;
+        cached = user_find_xsts_token( impl, relyingParty );
+    }
+    *token = cached->token;
+    return S_OK;
 }
 
 static HRESULT WINAPI user_RequestXstsToken( IUser *iface )
@@ -652,53 +732,16 @@ cleanup:
     return hr;
 }
 
-static HRESULT WINAPI user_CacheEndpoints( IUser *iface )
+static HRESULT parse_endpoints( IJsonObject *object, struct endpoint **out, UINT32 *outLen )
 {
-    struct XUser *impl = impl_from_IUser( iface );
-    IJsonObject *child = NULL, *object = NULL;
     IVector_IJsonValue *vector = NULL;
     struct endpoint *endpoints = NULL;
-    UINT32 endpointsLen = 0, policiesLen = 0;
-    struct policy *policies = NULL;
+    IJsonObject *child = NULL;
     IJsonArray *array = NULL;
-    UCHAR *buffer = NULL;
-    SIZE_T size;
+    UINT32 endpointsLen = 0;
     HRESULT hr;
 
-    TRACE( "iface %p.\n", iface );
-
-    if (FAILED(hr = http_request( L"GET", L"title.mgmt.xboxlive.com", L"/titles/default/endpoints?type=1", NULL, NULL, ACCEPT_JSON, &buffer, &size )))
-        return hr;
-    if (FAILED(hr = parse_json( (char *)buffer, size, &object ))) goto cleanup;
-
-    if (FAILED(hr = get_json_array( object, L"SignaturePolicies", &array ))) goto cleanup;
-    if (FAILED(hr = IJsonArray_QueryInterface( array, &IID_IVector_IJsonValue, (void **)&vector ))) goto cleanup;
-    if (FAILED(hr = IVector_IJsonValue_get_Size( vector, &policiesLen ))) goto cleanup;
-    if (!(policies = calloc( policiesLen, sizeof(*policies) )))
-    {
-        hr = E_OUTOFMEMORY;
-        goto cleanup;
-    }
-
-    for (UINT32 i = 0; i < policiesLen; ++i)
-    {
-        DOUBLE maxBodyBytes, version;
-
-        if (FAILED(hr = IJsonArray_GetObjectAt( array, i, &child ))) goto cleanup;
-        if (FAILED(hr = get_json_number( child, L"MaxBodyBytes", &maxBodyBytes ))) goto cleanup;
-        if (FAILED(hr = get_json_number( child, L"Version", &version ))) goto cleanup;
-        policies[i].maxBodyBytes = maxBodyBytes;
-        policies[i].version = version;
-        IJsonObject_Release( child );
-        child = NULL;
-    }
-
-    IJsonArray_Release( array );
-    array = NULL;
-    IVector_IJsonValue_Release( vector );
-    vector = NULL;
-
-    if (FAILED(hr = get_json_array( object, L"EndPoints", &array ))) goto cleanup;
+    if (FAILED(hr = get_json_array( object, L"EndPoints", &array ))) return hr;
     if (FAILED(hr = IJsonArray_QueryInterface( array, &IID_IVector_IJsonValue, (void **)&vector ))) goto cleanup;
     if (FAILED(hr = IVector_IJsonValue_get_Size( vector, &endpointsLen ))) goto cleanup;
     if (!(endpoints = calloc( endpointsLen, sizeof(*endpoints) )))
@@ -734,6 +777,66 @@ static HRESULT WINAPI user_CacheEndpoints( IUser *iface )
         IJsonObject_Release( child );
         child = NULL;
     }
+
+    *out = endpoints;
+    *outLen = endpointsLen;
+    endpoints = NULL;
+
+cleanup:
+    if (child) IJsonObject_Release( child );
+    if (vector) IVector_IJsonValue_Release( vector );
+    IJsonArray_Release( array );
+    free_endpoints( endpoints, endpointsLen );
+    return hr;
+}
+
+static HRESULT WINAPI user_CacheEndpoints( IUser *iface )
+{
+    struct XUser *impl = impl_from_IUser( iface );
+    UINT32 endpointsLen = 0, policiesLen = 0;
+    IJsonObject *child = NULL, *object = NULL;
+    struct endpoint *endpoints = NULL;
+    IVector_IJsonValue *vector = NULL;
+    struct policy *policies = NULL;
+    IJsonArray *array = NULL;
+    UCHAR *buffer = NULL;
+    SIZE_T size;
+    HRESULT hr;
+
+    TRACE( "iface %p.\n", iface );
+
+    if (FAILED(hr = http_request( L"GET", L"title.mgt.xboxlive.com", L"/titles/default/endpoints?type=1", NULL, NULL, ACCEPT_JSON, &buffer, &size )))
+        return hr;
+    if (FAILED(hr = parse_json( (char *)buffer, size, &object ))) goto cleanup;
+
+    if (FAILED(hr = get_json_array( object, L"SignaturePolicies", &array ))) goto cleanup;
+    if (FAILED(hr = IJsonArray_QueryInterface( array, &IID_IVector_IJsonValue, (void **)&vector ))) goto cleanup;
+    if (FAILED(hr = IVector_IJsonValue_get_Size( vector, &policiesLen ))) goto cleanup;
+    if (!(policies = calloc( policiesLen, sizeof(*policies) )))
+    {
+        hr = E_OUTOFMEMORY;
+        goto cleanup;
+    }
+
+    for (UINT32 i = 0; i < policiesLen; ++i)
+    {
+        DOUBLE maxBodyBytes, version;
+
+        if (FAILED(hr = IJsonArray_GetObjectAt( array, i, &child ))) goto cleanup;
+        if (FAILED(hr = get_json_number( child, L"MaxBodyBytes", &maxBodyBytes ))) goto cleanup;
+        if (FAILED(hr = get_json_number( child, L"Version", &version ))) goto cleanup;
+        policies[i].maxBodyBytes = maxBodyBytes;
+        policies[i].version = version;
+        IJsonObject_Release( child );
+        child = NULL;
+    }
+
+    IJsonArray_Release( array );
+    array = NULL;
+    IVector_IJsonValue_Release( vector );
+    vector = NULL;
+
+    if (FAILED(hr = parse_endpoints( object, &endpoints, &endpointsLen ))) goto cleanup;
 
     free_endpoints( impl->endpoints, impl->endpointsLen );
     free( impl->policies );
@@ -782,6 +885,7 @@ static HRESULT finish_user_load( XUserHandle impl )
     SIZE_T settingsBufferSize;
     WCHAR *headers = NULL;
     IUser *iface = &impl->IUser_iface;
+    HSTRING xstsToken;
     HRESULT hr;
 
     if (FAILED(hr = IUser_RequestUserToken( iface )))
@@ -806,7 +910,8 @@ static HRESULT finish_user_load( XUserHandle impl )
     }
 
     userHash = WindowsGetStringRawBuffer( impl->userHash, &userHashLen );
-    token = WindowsGetStringRawBuffer( impl->xstsToken, &tokenLen );
+    if (FAILED(hr = user_get_xsts_token( impl, "http://xboxlive.com", &xstsToken ))) goto cleanup;
+    token = WindowsGetStringRawBuffer( xstsToken, &tokenLen );
     headersLen = wcslen( L"x-xbl-contract-version: 2\r\nAuthorization: XBL3.0 x=;" ) + userHashLen + tokenLen;
     if (!(headers = calloc( headersLen + 1, sizeof(WCHAR) )))
     {
@@ -1381,9 +1486,10 @@ struct XUserGetTokenAndSignatureContext
 
 static HRESULT WINAPI XUserGetTokenAndSignatureProvider( XAsyncOp op, const XAsyncProviderData *data )
 {
-    URL_COMPONENTSA uc = { .dwStructSize = sizeof(URL_COMPONENTSA), .dwHostNameLength = -1,
+    URL_COMPONENTSA uc = { .dwStructSize = sizeof(URL_COMPONENTSA), .dwSchemeLength = -1, .dwHostNameLength = -1,
             .dwUrlPathLength = -1, .dwExtraInfoLength = -1 };
     UINT32 authLen, bufLen, dataSize = 0, pathAndQueryLen, tokenLen, userHashLen, wAuthLen, wTokenLen, wUserHashLen;
+    char origin[INTERNET_MAX_SCHEME_LENGTH + INTERNET_MAX_HOST_NAME_LENGTH + 5];
     struct XUserGetTokenAndSignatureContext *context;
     char *auth, *method, *ptr, *signature;
     const WCHAR *wToken, *wUserHash;
@@ -1394,6 +1500,7 @@ static HRESULT WINAPI XUserGetTokenAndSignatureProvider( XAsyncOp op, const XAsy
     FILETIME timestamp;
     char *buf = NULL;
     BOOL xstsLocked = FALSE;
+    HSTRING xstsToken;
     HRESULT hr;
 
     if (FAILED(hr = QueryApiImpl( &CLSID_XThreadingImpl, &IID_IXThreadingImpl, (void **)&xthreading ))) return hr;
@@ -1438,16 +1545,13 @@ static HRESULT WINAPI XUserGetTokenAndSignatureProvider( XAsyncOp op, const XAsy
         case XAsyncOp_DoWork:
             if (!InternetCrackUrlA( context->url, 0, 0, &uc )) goto error;
             pathAndQueryLen = uc.dwUrlPathLength + uc.dwExtraInfoLength;
-            relyingParty = user_GetRelyingParty( context->user, &uc );
+            relyingParty = user_GetRelyingParty( context->user, &uc, origin, sizeof(origin) );
             AcquireSRWLockExclusive( &context->user->xstsLock );
             xstsLocked = TRUE;
-            if (!context->user->xstsRelyingParty || strcmp( context->user->xstsRelyingParty, relyingParty ))
-            {
-                if (FAILED(hr = user_request_xsts_token( context->user, relyingParty ))) goto cleanup;
-            }
+            if (FAILED(hr = user_get_xsts_token( context->user, relyingParty, &xstsToken ))) goto cleanup;
             TRACE( "Using XSTS relying party %s for %s.\n", debugstr_a( relyingParty ), debugstr_a( context->url ) );
             wUserHash = WindowsGetStringRawBuffer( context->user->userHash, &wUserHashLen );
-            wToken = WindowsGetStringRawBuffer( context->user->xstsToken, &wTokenLen );
+            wToken = WindowsGetStringRawBuffer( xstsToken, &wTokenLen );
             if (!(userHashLen = WideCharToMultiByte( CP_UTF8, WC_ERR_INVALID_CHARS, wUserHash, wUserHashLen, NULL, 0, NULL, NULL ))) goto error;
             if (!(tokenLen = WideCharToMultiByte( CP_UTF8, WC_ERR_INVALID_CHARS, wToken, wTokenLen, NULL, 0, NULL, NULL ))) goto error;
             wAuthLen = wcslen( L"XBL3.0 x=;" ) + wUserHashLen + wTokenLen;

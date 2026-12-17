@@ -260,7 +260,7 @@ _INIT:
                 else if (!strcmp( (char *)child->name, "TitleId" ))
                 {
                     char *value = (char *)xmlNodeGetContent( child );
-                    titleId = strtoul( value, NULL, 10 );
+                    titleId = strtoul( value, NULL, 16 );
                     free( value );
                 }
                 else if (!strcmp( (char *)child->name, "MSAFullTrust" ))
