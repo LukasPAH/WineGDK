@@ -119,13 +119,19 @@ public:
     }
 
     HRESULT WINAPI
-    SendRequestAsync( IXodusIPCPacket *packet, IAsyncOperation<IXodusIPCPacket *> **operation ) override
+    SendRequestAsync( IXodusIPCPacket *packet, UINT32 timeout, IAsyncOperation<IXodusIPCPacket *> **operation ) override
     {
+        auto params = new SendRequestParams{ .packet = packet, .timeout = timeout };
         HRESULT hr;
 
-        packet->AddRef();        
-        hr = AsyncOperation<IXodusIPCPacket *>::Create( static_cast<IUnknown *>(this), 
-                                packet, SendRequest, operation );
+        packet->AddRef();
+        hr = AsyncOperation<IXodusIPCPacket *>::Create( static_cast<IUnknown *>(this),
+                                params, SendRequest, operation );
+        if ( FAILED( hr ) )
+        {
+            packet->Release();
+            delete params;
+        }
 
         return hr;
     }
@@ -141,7 +147,9 @@ public:
         handler->AddRef();
         token->value = m_NextEventToken++;
         newCallback->token = token->value;
-        list_add_head( &m_Callbacks, &newCallback->entry );
+
+        const std::lock_guard<std::mutex> lock( m_CallbacksLock );
+        list_add_tail( &m_Callbacks, &newCallback->entry );
 
         return S_OK;
     }
@@ -153,12 +161,14 @@ public:
 
         TRACE("token %lld.\n", token.value);
 
+        const std::lock_guard<std::mutex> lock( m_CallbacksLock );
         LIST_FOR_EACH_ENTRY( oldCallback, &m_Callbacks, response_received_callback, entry )
         {
             if ( oldCallback->token == token.value )
             {
                 oldCallback->handler->Release();
                 list_remove( &oldCallback->entry );
+                delete oldCallback;
                 return S_OK;
             }
         }
@@ -183,14 +193,24 @@ private:
     struct SendRequestContext
     {
         HANDLE event;
+        UINT16 expectedType;
         IXodusIPCPacket *response;
+    };
+
+    struct SendRequestParams
+    {
+        IXodusIPCPacket *packet;
+        DWORD timeout;
     };
 
     static HRESULT WINAPI 
     SendRequest( IUnknown *invoker, PVOID param, PROPVARIANT *result )
     {
         auto iface = static_cast<IPCLayer *>( invoker );
-        auto packet = static_cast<IXodusIPCPacket *>( param );
+        auto params = static_cast<SendRequestParams *>( param );
+        IXodusIPCPacket *packet = params->packet;
+        DWORD timeout = params->timeout;
+        delete params;
 
         BYTE* messageBuffer;
         DWORD asyncres;
@@ -209,6 +229,8 @@ private:
 
         packet->get_Magic( &header.Magic );
         packet->get_MessageType( &header.Message_Type );
+        /* Xodus answers every request with a single message of the request's type + 1. */
+        context.expectedType = header.Message_Type + 1;
         packet->get_Message( &message );
         packet->Release();
 
@@ -241,9 +263,15 @@ private:
         nts = __wine_unix_call( unixhandle, send_frame, (void *)frame );
         CoTaskMemFree( frame->frame );
         delete frame;
-        if ( FAILED( nts ) ) return HRESULT_FROM_NT( nts );
+        if ( FAILED( nts ) )
+        {
+            iface->remove_ResponseReceived( token );
+            handler->Release();
+            CloseHandle( context.event );
+            return HRESULT_FROM_NT( nts );
+        }
 
-        asyncres = WaitForSingleObject( context.event, IPC_REQUEST_TIMEOUT_MS );
+        asyncres = WaitForSingleObject( context.event, timeout );
         status = iface->remove_ResponseReceived( token );
         handler->Release();
         CloseHandle( context.event );
@@ -251,7 +279,7 @@ private:
         if ( asyncres )
         {
             WARN("Timeout while waiting for a Xodus response.\n");
-            return HRESULT_FROM_NT( STATUS_TIMEOUT );
+            return HRESULT_FROM_WIN32( ERROR_TIMEOUT );
         }
 
         result->vt = VT_UNKNOWN;
@@ -274,11 +302,8 @@ private:
         if ( FAILED( status ) ) return status;
         TRACE( "Received Xodus response type %u.\n", messageType );
 
-        if ( messageType == 1 /* PING */ )
-            return S_OK; //Skip the packet we sent.
-
-        if ( messageType == 2 /* PONG */ )
-            TRACE("Got PONGED!\n");
+        if ( ctx->response || messageType != ctx->expectedType )
+            return S_FALSE;
 
         packet->AddRef();
         ctx->response = packet;
@@ -380,9 +405,12 @@ private:
 
                 messageBufferAccess->Release();
 
-                LIST_FOR_EACH_ENTRY( currCallback, &iface->m_Callbacks, response_received_callback, entry )
                 {
-                    currCallback->handler->Invoke( xodusPacket );
+                    const std::lock_guard<std::mutex> lock( iface->m_CallbacksLock );
+                    LIST_FOR_EACH_ENTRY( currCallback, &iface->m_Callbacks, response_received_callback, entry )
+                    {
+                        if ( currCallback->handler->Invoke( xodusPacket ) == S_OK ) break;
+                    }
                 }
                 // ---- //
 
@@ -408,6 +436,7 @@ private:
     };
 
     struct list m_Callbacks = LIST_INIT( m_Callbacks );
+    std::mutex m_CallbacksLock;
     std::atomic<INT64> m_NextEventToken{ 0 };
     std::atomic_long ref{ 1 };
 };

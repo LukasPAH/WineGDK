@@ -1052,7 +1052,8 @@ static HRESULT WINAPI XUserAddProvider( XAsyncOp op, const XAsyncProviderData *d
                     );
                     if (FAILED(hr))
                         WARN( "failed to request MSA token from Xodus, hr %#lx.\n", hr );
-                    else if ((async = await_IAsyncOperation_IMsaTokenResponse( operation, IPC_REQUEST_TIMEOUT_MS )))
+                    else if ((async = await_IAsyncOperation_IMsaTokenResponse( operation,
+                                    context->options & XUserAddOptions_AddDefaultUserAllowingUI ? INFINITE : IPC_REQUEST_TIMEOUT_MS )))
                     {
                         if (async == STATUS_TIMEOUT)
                             WARN( "Timeout while waiting for MSA_TOKEN_RESPONSE response.\n" );

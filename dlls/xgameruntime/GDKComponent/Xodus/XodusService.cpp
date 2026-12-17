@@ -156,7 +156,7 @@ private:
             message
         );
 
-        xodus_ipclayer->SendRequestAsync( xodusPacket, &response );
+        xodus_ipclayer->SendRequestAsync( xodusPacket, IPC_REQUEST_TIMEOUT_MS, &response );
 
         ret = AsyncOperationCompletedHandler<IXodusIPCPacket *>::await_AsyncOperation( response, INFINITE );
         if ( ret )
@@ -186,7 +186,7 @@ private:
         auto ctx = static_cast<MsaTokenRequestContext *>(param);
         IAsyncOperation<IXodusIPCPacket *> *asyncop = nullptr;
         HSTRING_HEADER classNameHeader;
-        IMsaTokenResponse *token;
+        IMsaTokenResponse *token = nullptr;
         IBufferFactory *factory;
         UINT16 messageType = 3; /* MSA_TOKEN_REQUEST */
         char *xml = nullptr;
@@ -208,7 +208,8 @@ private:
 
         /* Construct a new IPC Packet */
         requestPacket = new XodusIPCPacket( MagicHeaderType::XML, messageType, requestMessage );
-        xodus_ipclayer->SendRequestAsync( requestPacket, &asyncop );
+        if (FAILED(hr = xodus_ipclayer->SendRequestAsync( requestPacket, ctx->allowUi ? INFINITE : IPC_REQUEST_TIMEOUT_MS, &asyncop )))
+            goto cleanup;
         if (AsyncOperationCompletedHandler<IXodusIPCPacket *>::await_AsyncOperation( asyncop, INFINITE ))
         {
             hr = E_FAIL;
@@ -216,6 +217,11 @@ private:
         }
 
         if (FAILED(hr = asyncop->GetResults( &responsePacket ))) goto cleanup;
+        if (!responsePacket)
+        {
+            hr = E_FAIL;
+            goto cleanup;
+        }
         responsePacket->get_MessageType( &messageType );
         if (messageType != 4 /* MSA_TOKEN_RESPONSE */)
         {
@@ -226,7 +232,11 @@ private:
         responsePacket->get_Message( &responseMessage );
         if (FAILED(hr = responseMessage->QueryInterface<IBufferByteAccess>( &responseByteAccess ))) goto cleanup;
         if (FAILED(hr = responseByteAccess->Buffer( &buffer ))) goto cleanup;
-        xodus_xml_builder->FromMsaTokenResponseXml( reinterpret_cast<char *>(buffer), &token );
+        if (FAILED(hr = xodus_xml_builder->FromMsaTokenResponseXml( reinterpret_cast<char *>(buffer), &token )))
+        {
+            WARN( "Xodus returned no MSA token.\n" );
+            goto cleanup;
+        }
 
         result->vt = VT_UNKNOWN;
         result->punkVal = token;

@@ -40,11 +40,6 @@ HRESULT http_request( const WCHAR *method, const WCHAR *hostName, const WCHAR *p
     if (!WinHttpReceiveResponse( request, NULL )) goto error;
     if (!WinHttpQueryHeaders( request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                               WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX )) goto error;
-    if (status != 200)
-    {
-        hr = E_FAIL;
-        goto cleanup;
-    }
 
     /* buffer response data */
     *bufferSize = 0;
@@ -63,6 +58,13 @@ HRESULT http_request( const WCHAR *method, const WCHAR *hostName, const WCHAR *p
         *bufferSize += size;
     }
     while (size);
+
+    if (status != 200)
+    {
+        WARN( "%s %s returned HTTP %lu, body %s.\n", debugstr_w( hostName ), debugstr_w( pathAndQuery ), status,
+              debugstr_an( (char *)*buffer, *bufferSize ) );
+        hr = E_FAIL;
+    }
     goto cleanup;
 
 error:

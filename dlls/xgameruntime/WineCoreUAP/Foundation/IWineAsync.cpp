@@ -331,7 +331,7 @@ AsyncInfo::async_info_callback( TP_CALLBACK_INSTANCE *instance, void *iface, TP_
 {
     HRESULT hr;
     AsyncInfo *impl = static_cast<AsyncInfo *>( iface );
-    PROPVARIANT result;
+    PROPVARIANT result = {};
     IInspectable *operation = impl->IInspectable_outer;
     IWineAsyncOperationCompletedHandler *handler = nullptr;
     AsyncStatus status;

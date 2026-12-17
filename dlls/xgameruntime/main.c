@@ -39,6 +39,7 @@ BOOLEAN fullTrust = FALSE;
 
 BOOLEAN initializeCalled = FALSE;
 static BOOLEAN configLoaded = FALSE;
+static CO_MTA_USAGE_COOKIE mtaCookie;
 
 DEFINE_ASYNC_COMPLETED_HANDLER( async_action, IAsyncActionCompletedHandler, IAsyncAction );
 
@@ -125,7 +126,6 @@ BOOL WINAPI DllMain( HINSTANCE hinst, DWORD reason, void *reserved )
         case DLL_PROCESS_ATTACH:
         {
             DisableThreadLibraryCalls(hinst);
-            RoInitialize( RO_INIT_MULTITHREADED );
             xgameruntime_threading = LoadLibraryA("xgameruntime.dll.threading");
             break;
         }
@@ -134,7 +134,6 @@ BOOL WINAPI DllMain( HINSTANCE hinst, DWORD reason, void *reserved )
             if (msaAppId) free( msaAppId );
             if (xgameruntime) FreeLibrary(xgameruntime);
             if (xgameruntime_threading) FreeLibrary(xgameruntime_threading);
-            RoUninitialize();
         break;
     }
     return TRUE;
@@ -163,7 +162,11 @@ HRESULT WINAPI InitializeApiImplEx2( ULONG gdkVer, ULONG gsVer, CHAR mode, INITI
     LPCSTR xodus_prefix = XODUS_SOCKET_SUFFIX;
 
     IAsyncAction *pingAction = NULL;
+#endif
+    if (!mtaCookie && FAILED(CoIncrementMTAUsage( &mtaCookie )))
+        WARN( "Failed to keep an MTA alive.\n" );
 
+#if XODUS_INTEROP
     if (initializeCalled) goto _INIT;
 
     nts = __wine_init_unix_call();
