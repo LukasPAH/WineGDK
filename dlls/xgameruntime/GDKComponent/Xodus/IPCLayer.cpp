@@ -186,7 +186,7 @@ private:
 
     struct IPCFrame
     {
-        UINT32 frameSize;
+        SIZE_T frameSize;
         BYTE* frame;
     };
     
@@ -213,6 +213,7 @@ private:
         delete params;
 
         BYTE* messageBuffer;
+        UINT32 messageLength;
         DWORD asyncres;
         HRESULT status = S_OK;
         NTSTATUS nts;
@@ -234,7 +235,7 @@ private:
         packet->get_Message( &message );
         packet->Release();
 
-        status = message->get_Length( &frame->frameSize );
+        status = message->get_Length( &messageLength );
         if ( FAILED( status ) ) return status;
         status = message->QueryInterface<IBufferByteAccess>( &messageBufferByteAccess );
         message->Release();
@@ -243,10 +244,10 @@ private:
         messageBufferByteAccess->Release();
         if ( FAILED( status ) ) return status;
 
-        header.MessageLength = frame->frameSize;
+        header.MessageLength = messageLength;
         TRACE( "Sending Xodus message type %u, payload %u bytes.\n", header.Message_Type, header.MessageLength );
 
-        frame->frameSize += sizeof(IPCHeader_CTYPE);
+        frame->frameSize = messageLength + sizeof(IPCHeader_CTYPE);
 
         frame->frame = (PBYTE)CoTaskMemAlloc( sizeof(BYTE) * frame->frameSize );
         if ( !frame->frame )
