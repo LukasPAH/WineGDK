@@ -51,6 +51,7 @@
 #include <xsystem.h>
 #include <xgame.h>
 #include <xgameactivation.h>
+#include <xgameevent.h>
 #include <xgameruntimefeature.h>
 #include <xgameprotocol.h>
 #include <xgamesave.h>
@@ -119,6 +120,7 @@ extern IXUserImpl6 *x_user;
 extern IXUserDeviceImpl *x_user_device;
 extern IXGameProtocolImpl *x_gameprotocol_impl;
 extern IXGameActivationImpl *x_game_activation_impl;
+extern IXGameEventImpl *x_game_event_impl;
 extern IXGameSave *x_game_save_impl;
 
 #ifdef __cplusplus

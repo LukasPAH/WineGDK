@@ -1241,6 +1241,7 @@ SOURCES = \
 	xaudio2fx.idl \
 	xgameruntimefeature.idl \
 	xgameactivation.idl \
+	xgameevent.idl \
 	xgameprotocol.idl \
 	xgamesave.idl \
 	xcmc.h \

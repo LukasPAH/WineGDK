@@ -34,4 +34,5 @@ SOURCES = \
 	GDKComponent/Xodus/Unix/socket.c \
 	GDKComponent/System/XGameProtocol.c \
 	GDKComponent/System/XGameSave.c \
-	GDKComponent/System/XGameActivation.c
+	GDKComponent/System/XGameActivation.c \
+	GDKComponent/System/XGameEvent.c
