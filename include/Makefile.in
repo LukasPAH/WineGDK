@@ -1078,8 +1078,11 @@ SOURCES = \
 	windows.security.enterprisedata.idl \
 	windows.security.exchangeactivesyncprovisioning.idl \
 	windows.security.isolation.idl \
+	windows.storage.accesscache.idl \
 	windows.storage.fileproperties.idl \
 	windows.storage.idl \
+	windows.storage.pickers.idl \
+	windows.storage.provider.idl \
 	windows.storage.search.idl \
 	windows.storage.streams.idl \
 	windows.system.idl \
