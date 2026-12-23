@@ -318,8 +318,8 @@ static BOOL append( WCHAR **buf, size_t *len, const WCHAR *str, UINT32 str_len )
 WCHAR *file_type_choices_to_filters( IMap_HSTRING_IVector_HSTRING *iface )
 {
     struct choices_map *impl = impl_from_IMap_HSTRING_IVector_HSTRING( iface );
-    WCHAR *ret = NULL;
-    size_t len = 0;
+    WCHAR *ret = NULL, *patterns = NULL;
+    size_t len = 0, patterns_len;
     UINT32 i, j;
 
     EnterCriticalSection( &impl->cs );
@@ -327,12 +327,10 @@ WCHAR *file_type_choices_to_filters( IMap_HSTRING_IVector_HSTRING *iface )
     {
         const WCHAR *label;
         UINT32 label_len, count = 0;
-        BOOL first = TRUE;
 
         label = WindowsGetStringRawBuffer( impl->keys[i], &label_len );
         if (!impl->values[i] || FAILED(IVector_HSTRING_get_Size( impl->values[i], &count )) || !count) continue;
-        append( &ret, &len, label, label_len );
-        append( &ret, &len, L"\t", 1 );
+        patterns_len = 0;
         for (j = 0; j < count; j++)
         {
             const WCHAR *ext;
@@ -344,15 +342,24 @@ WCHAR *file_type_choices_to_filters( IMap_HSTRING_IVector_HSTRING *iface )
             if (ext_len && *ext == '.') { ext++; ext_len--; }
             if (ext_len)
             {
-                if (!first) append( &ret, &len, L";", 1 );
-                append( &ret, &len, L"*.", 2 );
-                append( &ret, &len, ext, ext_len );
-                first = FALSE;
+                if (patterns_len) append( &patterns, &patterns_len, L";", 1 );
+                append( &patterns, &patterns_len, L"*.", 2 );
+                append( &patterns, &patterns_len, ext, ext_len );
             }
             WindowsDeleteString( str );
         }
+        if (!patterns_len) continue;
+        if (!label_len)
+        {
+            label = patterns;
+            label_len = patterns_len;
+        }
+        append( &ret, &len, label, label_len );
+        append( &ret, &len, L"\t", 1 );
+        append( &ret, &len, patterns, patterns_len );
         append( &ret, &len, L"\n", 1 );
     }
     LeaveCriticalSection( &impl->cs );
+    free( patterns );
     return ret;
 }
